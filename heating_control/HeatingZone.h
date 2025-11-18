@@ -1,19 +1,8 @@
+#include "FSM.h"
+
 class HeatingZone
 {
-  private:
-    String _name;
-    Valve *_valve;
-    Thermostat *_thermostat;
-    elapsedMillis sinceCoolDownRequested = 0;
-    
   public:
-    HeatingZone(String name, Valve *valve, Thermostat *thermostat) {
-      _name = name;
-      _valve = valve;
-      _thermostat = thermostat;
-      _state = States::off;
-    }
-
     enum States {
       off, // 0
       inhibited, // 1
@@ -24,41 +13,109 @@ class HeatingZone
       on // 6
     };
 
-    States _state;
+  private:
+    String _name;
+    Valve *_valve;
+    Thermostat *_thermostat;
+    elapsedMillis sinceCoolDownRequested = 0;
+    FSM<States> *_fsm;
+    
+    // State transition validator
+    static bool isValidTransition(States from, States to) {
+      // Define valid state transitions
+      switch (from) {
+        case States::off:
+          // From off, can go to requested or inhibited
+          return (to == States::requested || to == States::inhibited);
+          
+        case States::inhibited:
+          // From inhibited, can only go to off (via uninhibit)
+          return (to == States::off);
+          
+        case States::requested:
+          // From requested, can go to on, shutDownRequested, coolDownRequested, or inhibited
+          return (to == States::on || to == States::shutDownRequested || 
+                  to == States::coolDownRequested || to == States::coolDownWithInhibitRequested ||
+                  to == States::inhibited);
+          
+        case States::on:
+          // From on, can request shutdown, cooldown, or inhibit
+          return (to == States::shutDownRequested || to == States::coolDownRequested || 
+                  to == States::coolDownWithInhibitRequested || to == States::inhibited);
+          
+        case States::shutDownRequested:
+          // From shutDownRequested, can go to off
+          return (to == States::off);
+          
+        case States::coolDownRequested:
+          // From coolDownRequested, can go to off
+          return (to == States::off);
+          
+        case States::coolDownWithInhibitRequested:
+          // From coolDownWithInhibitRequested, can go to inhibited
+          return (to == States::inhibited);
+          
+        default:
+          return false;
+      }
+    }
+    
+  public:
+    HeatingZone(String name, Valve *valve, Thermostat *thermostat) {
+      _name = name;
+      _valve = valve;
+      _thermostat = thermostat;
+      _fsm = new FSM<States>(name, States::off, isValidTransition);
+    }
+    
+    ~HeatingZone() {
+      delete _fsm;
+    }
+
+    States getState() const {
+      return _fsm->getState();
+    }
 
     void Request() {
-      if (_state == States::inhibited) {
-        // do nothing
+      States currentState = _fsm->getState();
+      if (currentState == States::inhibited) {
+        // do nothing - cannot request from inhibited state
         return;
-      } else if (_state != States::requested) {
+      } else if (currentState != States::requested) {
         getValve()->On();
-        _state = States::requested;        
+        _fsm->transitionTo(States::requested);
       }
     }
 
     void RequestShutDown() {
-      Serial.print("Req shutdown");
-      Serial.println(_state);
+      Serial.println("Requesting shutdown");
       getValve()->Off();
-      _state = States::shutDownRequested; // this _should_ immediately shut down            
+      _fsm->transitionTo(States::shutDownRequested);
     }
 
     void RequestCoolDownWithInhibit() {
-      RequestCoolDown();
-      _state = States::coolDownWithInhibitRequested;
+      if (!getValve()->IsValveOpen()) {
+        // Shut down immediately and inhibit
+        Serial.println("Requesting immediate inhibit");
+        getValve()->Off();
+        _fsm->transitionTo(States::inhibited);
+      } else {
+        Serial.println("Requesting Cooldown with Inhibit");
+        _fsm->transitionTo(States::coolDownWithInhibitRequested);
+        sinceCoolDownRequested = 0;
+      }
     }
 
     // Shut down immediately and inhibit
     void Inhibit() {
-      Serial.print("Inhibit");
-      Serial.println(_state);
+      Serial.println("Inhibiting zone");
       getValve()->Off();
-      _state = States::inhibited; 
+      _fsm->transitionTo(States::inhibited);
     }
 
     void Uninhibit() {
-      if (_state == States::inhibited) {
-        _state = States::off;
+      if (_fsm->getState() == States::inhibited) {
+        _fsm->transitionTo(States::off);
       }
     }
 
@@ -66,21 +123,29 @@ class HeatingZone
       if (!getValve()->IsValveOpen()) {
         // Shut down immediately...
         Serial.println("Requesting immediate shutdown");
-        RequestShutDown();       
+        RequestShutDown();
       } else {
         Serial.println("Requesting Cooldown");
-        _state = States::coolDownRequested;
-        sinceCoolDownRequested = 0;      
+        _fsm->transitionTo(States::coolDownRequested);
+        sinceCoolDownRequested = 0;
       }
     }
 
     bool IsCoolingDown() {
-      return _state == States::coolDownRequested || _state == States::coolDownWithInhibitRequested;
+      States currentState = _fsm->getState();
+      return currentState == States::coolDownRequested || 
+             currentState == States::coolDownWithInhibitRequested;
     }
 
     bool IsOff() {
-      if (_state == States::requested || _state == States::on) return false;
-      return _state == States::off || _state == States::shutDownRequested || _state == States::coolDownWithInhibitRequested || _state == States::coolDownRequested;
+      States currentState = _fsm->getState();
+      if (currentState == States::requested || currentState == States::on) {
+        return false;
+      }
+      return currentState == States::off || 
+             currentState == States::shutDownRequested || 
+             currentState == States::coolDownWithInhibitRequested || 
+             currentState == States::coolDownRequested;
     }
 
     bool IsOn() {
@@ -88,14 +153,18 @@ class HeatingZone
     }
 
     void ProcessThermostat() {
-      //Serial.println("Process therm");
-      if (getThermostat() != NULL && getThermostat()->IsOn() && _state != States::requested && _state != States::on && _state != States::coolDownWithInhibitRequested) {
-        //Serial.println("Therm on");
+      States currentState = _fsm->getState();
+      
+      if (getThermostat() != NULL && getThermostat()->IsOn() && 
+          currentState != States::requested && 
+          currentState != States::on && 
+          currentState != States::coolDownWithInhibitRequested) {
         mqttClient.publish(String("heating/" + _name + "_thermostat_pub").c_str(), "on", true);
         Request();
       }
 
-      if (getThermostat() != NULL && getThermostat()->IsOff() && _state == States::on) {
+      if (getThermostat() != NULL && getThermostat()->IsOff() && 
+          currentState == States::on) {
         mqttClient.publish(String("heating/" + _name + "_thermostat_pub").c_str(), "off", true);
         RequestCoolDown();
       }
@@ -105,34 +174,39 @@ class HeatingZone
       ProcessThermostat();
       getValve()->Update();
 
-      if (_state == States::coolDownRequested || _state == States::coolDownWithInhibitRequested) {
+      States currentState = _fsm->getState();
+
+      // Handle cooldown states
+      if (currentState == States::coolDownRequested || 
+          currentState == States::coolDownWithInhibitRequested) {
         if (sinceCoolDownRequested > COOLDOWN_TIME * 1000) {
-          getValve()->Off();        
+          getValve()->Off();
         }
 
         if (getValve()->IsOff() && getValve()->IsClosed()) {
-          if (_state == States::coolDownWithInhibitRequested) {
-            _state = States::inhibited;
+          if (currentState == States::coolDownWithInhibitRequested) {
+            _fsm->transitionTo(States::inhibited);
           } else {
-            _state = States::off;
+            _fsm->transitionTo(States::off);
           }
         }
       }
 
-      if (getValve()->IsValveOpen() && _state == States::requested) {
-        _state = States::on;
+      // Transition from requested to on when valve opens
+      if (getValve()->IsValveOpen() && currentState == States::requested) {
+        _fsm->transitionTo(States::on);
       }
 
-      if (_state == States::shutDownRequested && getValve()->IsOff() && getValve()->IsClosed()) {
-        _state = States::off;
+      // Transition from shutDownRequested to off when valve closes
+      if (currentState == States::shutDownRequested && 
+          getValve()->IsOff() && getValve()->IsClosed()) {
+        _fsm->transitionTo(States::off);
       }
 
-      if (_state == States::coolDownWithInhibitRequested && getValve()->IsClosed()) {
-        _state = States::inhibited;
-      }
-
-      Serial.println("Zone " + getName() + " update state: ");
-      Serial.println(_state);
+      Serial.print("Zone ");
+      Serial.print(getName());
+      Serial.print(" state: ");
+      Serial.println(static_cast<int>(currentState));
     }
 
     Valve *getValve() {
@@ -148,7 +222,7 @@ class HeatingZone
     }
 
     bool IsBoilerRequired() {
-      return _state == States::on;
+      return _fsm->getState() == States::on;
     }
 
     bool IsPumpRequired() {

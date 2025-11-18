@@ -1,3 +1,4 @@
+#include "FSM.h"
 
 #define VALVE_TIME             30000L    // 30 seconds to open/close a valve (on the safe site; takes typically 10 seconds)
 #define PUMP_MAINTENANCE_TIME  1300000L // Activates pump maintenance run once per 36 hours. Needed to keep pump working (not implemented right now)
@@ -184,20 +185,53 @@ class Manipulator : public IODevice
 // loop() must call Update() to keep track if the valve is fully open or closed
 class Valve : public Manipulator
 {
+  public:
+    enum States {
+      closed,    // 0 - valve is closed
+      opening,   // 1 - valve is opening
+      open,      // 2 - valve is fully open
+      closing,   // 3 - valve is closing
+      failedOpen,   // 4 - failed to close
+      failedClosed  // 5 - failed to open
+    };
+
   private:
     long transitionCount;
     Switch *microswitch;
-
-    enum States {
-      open,
-      closed,
-      failedOpen,
-      failedClosed,
-      opening,
-      closing
-    };
-
-    States _state;
+    FSM<States> *_fsm;
+    
+    // State transition validator
+    static bool isValidTransition(States from, States to) {
+      // Define valid state transitions for valve
+      switch (from) {
+        case States::closed:
+          // From closed, can only start opening or fail
+          return (to == States::opening);
+          
+        case States::opening:
+          // From opening, can succeed (open), fail, or be interrupted (closing)
+          return (to == States::open || to == States::failedClosed || to == States::closing);
+          
+        case States::open:
+          // From open, can only start closing
+          return (to == States::closing);
+          
+        case States::closing:
+          // From closing, can succeed (closed), fail, or be interrupted (opening)
+          return (to == States::closed || to == States::failedOpen || to == States::opening);
+          
+        case States::failedOpen:
+          // From failedOpen, can try closing again or opening
+          return (to == States::closing || to == States::opening);
+          
+        case States::failedClosed:
+          // From failedClosed, can try opening again or closing
+          return (to == States::opening || to == States::closing);
+          
+        default:
+          return false;
+      }
+    }
     
     //constructor
   public:
@@ -205,50 +239,71 @@ class Valve : public Manipulator
       Serial.println(name + " valve microswitch:" + String(microswitchPin));
       microswitch = new Switch(microswitchPin, "MS." + name);
       transitionCount = 0;
+      _fsm = new FSM<States>("Valve-" + name, States::closed, isValidTransition);
+    }
+    
+    ~Valve() {
+      delete _fsm;
     }
 
     bool IsValveOpen()   {
-      //Serial.println(microswitch->IsOn());
-      return _state == States::open; // valve is requested to be open and has actually opened
+      return _fsm->getState() == States::open;
     }
 
     bool IsClosed() {
-      return _state == States::failedClosed || _state == States::closed;
+      States currentState = _fsm->getState();
+      return currentState == States::failedClosed || currentState == States::closed;
     }
 
   public:
-    bool FailedClosed() { // todo: consider making this permanent, so it doesn't get reset every time?
-      return _state == States::failedClosed;
+    bool FailedClosed() {
+      return _fsm->getState() == States::failedClosed;
     }
 
     bool FailedOpen() {
-      return _state == States::failedOpen;
+      return _fsm->getState() == States::failedOpen;
     }
 
     bool IsOpening() {
-      return _state == States::opening;
+      return _fsm->getState() == States::opening;
     }
 
     // Execute once per pass in the sketch loop() !!!
     void Update() {
-      if (IsOn()) {
+      States currentState = _fsm->getState();
+      
+      if (IsOn()) {  // Valve should be opening/open
         if (microswitch->IsOn()) {
-          _state = States::open;
-        } else if (_sinceStateChanged > VALVE_TIME) {
-          if (!microswitch->IsOn()) {
-            //Serial.println("Failed closed");
-            _state = States::failedClosed;
+          // Valve is fully open
+          if (currentState != States::open) {
+            _fsm->transitionTo(States::open);
           }
+        } else if (_sinceStateChanged > VALVE_TIME) {
+          // Timeout - valve failed to open
+          if (currentState == States::opening && !microswitch->IsOn()) {
+            Serial.println("Valve failed to open");
+            _fsm->transitionTo(States::failedClosed);
+          }
+        } else if (currentState == States::closed || currentState == States::failedOpen) {
+          // Starting to open
+          _fsm->transitionTo(States::opening);
         }
       }
-      else { // Valve is closing
+      else {  // Valve should be closing/closed
         if (microswitch->IsOff()) {
-          _state = States::closed;
-        } else if (_sinceStateChanged > VALVE_TIME) {
-          if (microswitch->IsOn()) {
-            //Serial.println("Failed open");
-            _state = States::failedOpen;
+          // Valve is fully closed
+          if (currentState != States::closed) {
+            _fsm->transitionTo(States::closed);
           }
+        } else if (_sinceStateChanged > VALVE_TIME) {
+          // Timeout - valve failed to close
+          if (currentState == States::closing && microswitch->IsOn()) {
+            Serial.println("Valve failed to close");
+            _fsm->transitionTo(States::failedOpen);
+          }
+        } else if (currentState == States::open || currentState == States::failedClosed) {
+          // Starting to close
+          _fsm->transitionTo(States::closing);
         }
       }
     }
