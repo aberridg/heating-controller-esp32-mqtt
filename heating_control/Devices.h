@@ -1,3 +1,6 @@
+#ifndef DEVICES_H
+#define DEVICES_H
+
 #include "FSM.h"
 
 #define VALVE_TIME             30000L    // 30 seconds to open/close a valve (on the safe site; takes typically 10 seconds)
@@ -385,3 +388,5 @@ class LED : public Manipulator
           On();      
     }
 };
+
+#endif // DEVICES_H

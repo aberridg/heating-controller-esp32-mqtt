@@ -1,3 +1,6 @@
+#ifndef HEATINGSYSTEM_H
+#define HEATINGSYSTEM_H
+
 class HeatingSystem
 {
   private:
@@ -179,3 +182,5 @@ class HeatingSystem
       }
     }
 };
+
+#endif // HEATINGSYSTEM_H

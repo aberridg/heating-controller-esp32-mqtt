@@ -1,3 +1,6 @@
+#ifndef HEATINGZONE_H
+#define HEATINGZONE_H
+
 #include "FSM.h"
 
 class HeatingZone
@@ -230,3 +233,5 @@ class HeatingZone
     }
         
 }; // End of HeatingZone class
+
+#endif // HEATINGZONE_H
