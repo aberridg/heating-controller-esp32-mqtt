@@ -69,7 +69,13 @@ struct FakeDisplay { void display() {} void clear() {} void drawString(int, int,
 inline FakeDisplay display;
 
 struct FakeMqtt {
-  bool publish(const char *t, const char *p, bool = false) { fake::published.push_back({t, p}); return true; }
+  // The real library reuses the incoming message's memory when it publishes, so the fake does too.
+  std::string *incoming[2] = {nullptr, nullptr};
+  bool publish(const char *t, const char *p, bool = false) {
+    fake::published.push_back({t, p});
+    for (auto *m : incoming) if (m) for (char &c : *m) c = '#';
+    return true;
+  }
   bool subscribe(const char *) { return true; }
 };
 inline FakeMqtt mqttClient;

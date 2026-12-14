@@ -1,9 +1,9 @@
-
+#pragma once
 #define VALVE_TIME             30000L    // 30 seconds to open/close a valve (on the safe site; takes typically 10 seconds)
-#define PUMP_MAINTENANCE_TIME  1300000L // Activates pump maintenance run once per 36 hours. Needed to keep pump working (not implemented right now)
-#define PUMP_ACTIVATION_TIME   5000L    // Activates the pump for ca 8 minutes 
-#define COOLDOWN_TIME          1800L   // When heating is done, continue water circulation for another 30 minutes
-// This enables further dissipation of the heat into the system (typically takes 15 to 30 minutes)
+#define PUMP_LEAD_TIME         10000L   // The pump runs this long (ms) before the boiler may start
+#define LEFTOVER_TIME          900L     // When the boiler stops, pump its heat into the hot water for this long (s): an old, heavy boiler
+#define COMMAND_TIMEOUT        12000L   // A zone's "on" is forgotten if it isn't repeated within this time (s): 3 h 20 min
+#define SWITCH_READINGS        5        // A switch must give the same new reading this many times in a row (one a second)
 
 elapsedMillis sincePrintOLED;
 bool flushed = false;
@@ -74,47 +74,32 @@ class IODevice {
     }
 };
 
-// Thermostat: reads a digital input
+// Switch: reads a digital input. Closed contact = on.
 class Switch : public IODevice
 {
-    //vars
   private:
-    int _Counter; // used to prevent reading intermittent switching (dender)
+    int _Counter = 0; // used to prevent reading intermittent switching (dender)
 
-    //constructor
   public:
     Switch(int pin, String name) : IODevice(pin, name)   {
-      Serial.println(String(pin) + name + " constructed ");
-      _Counter = 0;
       pinMode(_Pin, INPUT_PULLUP);
     }
 
-    //methods
-    bool IsOn()   {
-      //Serial.println("Switch IsOn");
-      if (digitalRead(_Pin) == HIGH  && _IsOn == true) // open contact while on
-      {
-        if ( _Counter++ > 5) // only act after  5 times the same read out
-        {
-          _IsOn = false;
-          DebugPrintState();
-          _Counter = 0;
-        }
-      }
-      else if (digitalRead(_Pin) == LOW  && _IsOn == false) // closed contact while off
-      {
-        if ( _Counter++ > 5) // only act after  5 times the same read out
-        {
-          _IsOn = true;
-          DebugPrintState();
-          _Counter = 0;
-        }
-      }
-      else
-      {
+    // Call once a second, and only from one place. True if the switch has changed.
+    bool Read() {
+      bool closed = digitalRead(_Pin) == LOW;
+      if (closed == _IsOn) {
         _Counter = 0;
+        return false;
       }
-      //Serial.println(_IsOn);
+      if (++_Counter < SWITCH_READINGS) return false;
+      _IsOn = closed;
+      _Counter = 0;
+      DebugPrintState();
+      return true;
+    }
+
+    bool IsOn() {
       return _IsOn;
     }
 };
@@ -180,129 +165,34 @@ class Manipulator : public IODevice
 };
 
 // Valve: controls a valve on a digital output via a relay.
-// These valves have microswitches to detect when they are open
-// loop() must call Update() to keep track if the valve is fully open or closed
+// These valves have microswitches to detect when they are open.
+// Nothing is remembered: where the valve is follows from its power, its switch and the time since it was switched.
 class Valve : public Manipulator
 {
   private:
-    long transitionCount;
     Switch *microswitch;
 
-    enum States {
-      open,
-      closed,
-      failedOpen,
-      failedClosed,
-      opening,
-      closing
-    };
+    bool HadTimeToMove() {
+      return _sinceStateChanged > VALVE_TIME;
+    }
 
-    States _state = States::closed;
-    
-    //constructor
   public:
     Valve(int pin, int microswitchPin, String name) : Manipulator(pin, name)   {
-      Serial.println(name + " valve microswitch:" + String(microswitchPin));
       microswitch = new Switch(microswitchPin, "MS." + name);
-      transitionCount = 0;
     }
 
-    bool IsValveOpen()   {
-      //Serial.println(microswitch->IsOn());
-      return _state == States::open; // valve is requested to be open and has actually opened
+    // Call once a second
+    void Read() {
+      microswitch->Read();
     }
 
-    bool IsClosed() {
-      return _state == States::failedClosed || _state == States::closed;
-    }
+    bool IsValveOpen()  { return IsOn() && microswitch->IsOn(); } // meant to be open, and it is
+    bool IsClosed()     { return IsOff() && microswitch->IsOff(); }
+    bool FailedClosed() { return IsOn() && microswitch->IsOff() && HadTimeToMove(); }
+    bool FailedOpen()   { return IsOff() && microswitch->IsOn() && HadTimeToMove(); }
 
-  public:
-    bool FailedClosed() { // todo: consider making this permanent, so it doesn't get reset every time?
-      return _state == States::failedClosed;
-    }
-
-    bool FailedOpen() {
-      return _state == States::failedOpen;
-    }
-
-    bool IsOpening() {
-      return _state == States::opening;
-    }
-
-    // Execute once per pass in the sketch loop() !!!
-    void Update() {
-      if (IsOn()) {
-        if (microswitch->IsOn()) {
-          _state = States::open;
-        } else if (_sinceStateChanged > VALVE_TIME) {
-          if (!microswitch->IsOn()) {
-            //Serial.println("Failed closed");
-            _state = States::failedClosed;
-          }
-        }
-      }
-      else { // Valve is closing
-        if (microswitch->IsOff()) {
-          _state = States::closed;
-        } else if (_sinceStateChanged > VALVE_TIME) {
-          if (microswitch->IsOn()) {
-            //Serial.println("Failed open");
-            _state = States::failedOpen;
-          }
-        }
-      }
-    }
-};
-
-
-// Pump: a pump need to be activated several times a week to keep them going.
-// loop() must call Update() to keep track when a maintenance activation is needed
-class Pump : public Manipulator
-{
-    // valves react slowly (3-5 minutes) so this class adds this transition awareness
-  private:
-    long counter;
-    bool doMaintenance;
-
-    //constructor
-  public:
-    Pump(int pin, String name) : Manipulator(pin, name)   {
-      counter = 0;
-      doMaintenance = false;
-    }
-
-    bool doMaintenanceRun()   {
-      return doMaintenance;
-    }
-
-    virtual void onSwitch() {  // change in on/off state
-      Manipulator::onSwitch();
-      counter = 0;
-    }
-
-    // run this method every pass in loop()
-    void Update()   {
-      if (IsOn()) {
-        if (counter < PUMP_ACTIVATION_TIME) {
-          counter++;
-        } else if (doMaintenance) {
-          clearDisplay();
-          printTimeStamp();
-          printOLED(": Pump Maintenance cleared"); 
-          doMaintenance = false;
-        }
-      }
-      else {
-        if (counter < PUMP_MAINTENANCE_TIME) {
-          counter++;
-        }  else if (doMaintenance == false) {
-          clearDisplay();
-          printTimeStamp();
-          printOLED(": Pump Maintenance needed"); 
-          doMaintenance = true;
-        }
-      }
-    }
+    // Open, or still on its way to closing
+    bool LetsWaterThrough() { return microswitch->IsOn() && !FailedOpen(); }
 };
 
 // LED; besides on/off it offers a method to alternate the LED (1Hz)

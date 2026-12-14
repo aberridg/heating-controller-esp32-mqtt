@@ -90,8 +90,6 @@ SSD1306 display(0x3c, 32, 33); // instance for the OLED. Addr, SDA, SCL
 // Some fixed devices:
 LED           iLED(INDICATION_LED, "Indicator LED"); // can be removed if you run out of IO's
 //LED           hLED(HEATING_LED, "Heating LED");
-Manipulator   CV(BOILER_PIN, "Boiler");
-Pump          FUPump(FU_PUMP_PIN, "Pump");
 
 // The main controller
 HeatingSystem heatingSystem(BOILER_PIN, FU_PUMP_PIN);
@@ -100,8 +98,6 @@ void printConfiguration() {
   clearDisplay();
   iLED.PrintState();
   //hLED.PrintState();
-  printOLED(CV.PrintState());
-  printOLED(FUPump.PrintState());
   printOLED(heatingSystem.PrintState());
 
 }
@@ -199,6 +195,7 @@ void setup()
   heatingSystem.AddZone(engr);
   heatingSystem.AddZone(gran);
   heatingSystem.AddZone(dhw);
+  dhw->TakeLeftoverHeat();
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);

@@ -1,159 +1,99 @@
+#pragma once
+#include "./ZoneStates.h"
+
+// One heating zone: a valve and, for hot water, a thermostat.
+// Messages and the thermostat only set what is wanted. ZoneStates.h decides what happens.
 class HeatingZone
 {
   private:
     String _name;
     Valve *_valve;
-    Thermostat *_thermostat;
-    elapsedMillis sinceCoolDownRequested = 0;
-    
+    Thermostat *_thermostat; // NULL: the zone is switched by MQTT
+    ZoneState _state = ZoneState::off;
+    bool _called = false;    // the last message was "on"
+    bool _inhibited = false;
+    bool _takesLeftover = false;
+    elapsedMillis _sinceCalled;
+    elapsedMillis _sinceStateChanged;
+    String _published;       // last state sent, so that only changes are sent
+
+    bool IsWanted() {
+      if (_inhibited) return false;
+      return _thermostat != NULL ? _thermostat->IsOn() : _called;
+    }
+
+    void Publish(const char *suffix, const char *text) {
+      mqttClient.publish(String("heating/" + _name + suffix).c_str(), text, true);
+    }
+
   public:
     HeatingZone(String name, Valve *valve, Thermostat *thermostat) {
       _name = name;
       _valve = valve;
       _thermostat = thermostat;
-      _state = States::off;
     }
 
-    enum States {
-      off, // 0
-      inhibited, // 1
-      requested, // 2
-      shutDownRequested, // 3
-      coolDownWithInhibitRequested, // 4
-      coolDownRequested, // 5
-      on // 6
-    };
+    // Heat left in the boiler when it stops goes here, also when inhibited: the boiler stays off.
+    void TakeLeftoverHeat() { _takesLeftover = true; }
 
-    States _state;
+    // ---- What is wanted ----
+    void On() {
+      if (_inhibited) return;
+      _called = true;
+      _sinceCalled = 0;
+    }
+    void Off()       { _called = false; }
+    void Inhibit()   { _inhibited = true; _called = false; }
+    void Uninhibit() { _inhibited = false; }
 
-    void Request() {
-      if (_state == States::inhibited) {
-        // do nothing
-        return;
-      } else if (_state != States::requested) {
-        getValve()->On();
-        _state = States::requested;        
-      }
+    // ---- Once a second: read the switches, then decide ----
+    void ReadSwitches() {
+      _valve->Read();
+      if (_thermostat != NULL && _thermostat->Read()) PublishThermostat();
+      // Home Assistant repeats "on" all the time. If that stops, don't heat for ever.
+      if (_called && _sinceCalled > COMMAND_TIMEOUT * 1000) _called = false;
     }
 
-    void RequestShutDown() {
-      Serial.print("Req shutdown");
-      Serial.println(_state);
-      getValve()->Off();
-      _state = States::shutDownRequested; // this _should_ immediately shut down            
+    void Decide(bool otherOpen, bool otherHeating, bool leftover) {
+      ZoneFacts facts;
+      facts.wanted = IsWanted();
+      facts.valveOpen = _valve->IsValveOpen();
+      facts.valveClosed = _valve->IsClosed();
+      facts.otherOpen = otherOpen;
+      facts.otherHeating = otherHeating;
+      facts.takesLeftover = _takesLeftover;
+      facts.leftover = leftover;
+      facts.timeUp = _sinceStateChanged > (_state == ZoneState::takingLeftover ? LEFTOVER_TIME * 1000 : VALVE_TIME);
+
+      ZoneState next = NextZoneState(_state, facts);
+      if (next == _state) return;
+      Serial.println("Zone " + _name + ": " + ZoneStateName(next));
+      _state = next;
+      _sinceStateChanged = 0;
+      if (ValvePowered(_state)) _valve->On(); else _valve->Off();
     }
 
-    void RequestCoolDownWithInhibit() {
-      RequestCoolDown();
-      _state = States::coolDownWithInhibitRequested;
+    // ---- What the others need to know ----
+    // Only with the valve really open: if it shuts or fails, the pump stops, so the boiler must too.
+    bool IsHeating() { return _state == ZoneState::heating && _valve->IsValveOpen(); }
+    bool IsOpen()    { return _valve->IsValveOpen(); }
+    bool IsTakingLeftover() { return _state == ZoneState::takingLeftover; }
+    bool IsPumpRequired() { return _valve->LetsWaterThrough(); }
+
+    // ---- Reporting ----
+    void PublishThermostat() {
+      if (_thermostat != NULL) Publish("_thermostat_pub", _thermostat->IsOn() ? "on" : "off");
     }
 
-    // Shut down immediately and inhibit
-    void Inhibit() {
-      Serial.print("Inhibit");
-      Serial.println(_state);
-      getValve()->Off();
-      _state = States::inhibited; 
+    // What the zone is really doing; "heating/Mill_pub" only repeats the last message.
+    void PublishState(bool always) {
+      String text = _valve->FailedClosed() ? "valve stuck closed" : _valve->FailedOpen() ? "valve stuck open" : ZoneStateName(_state);
+      if (!always && strcmp(text.c_str(), _published.c_str()) == 0) return;
+      _published = text;
+      Publish("_state", text.c_str());
     }
 
-    void Uninhibit() {
-      if (_state == States::inhibited) {
-        _state = States::off;
-      }
-    }
-
-    void RequestCoolDown() {
-      if (!getValve()->IsValveOpen()) {
-        // Shut down immediately...
-        Serial.println("Requesting immediate shutdown");
-        RequestShutDown();       
-      } else {
-        Serial.println("Requesting Cooldown");
-        _state = States::coolDownRequested;
-        sinceCoolDownRequested = 0;      
-      }
-    }
-
-    bool IsCoolingDown() {
-      return _state == States::coolDownRequested || _state == States::coolDownWithInhibitRequested;
-    }
-
-    bool IsOff() {
-      if (_state == States::requested || _state == States::on) return false;
-      return _state == States::off || _state == States::shutDownRequested || _state == States::coolDownWithInhibitRequested || _state == States::coolDownRequested;
-    }
-
-    bool IsOn() {
-      return !IsOff();
-    }
-
-    void ProcessThermostat() {
-      //Serial.println("Process therm");
-      if (getThermostat() != NULL && getThermostat()->IsOn() && _state != States::requested && _state != States::on && _state != States::coolDownWithInhibitRequested) {
-        //Serial.println("Therm on");
-        mqttClient.publish(String("heating/" + _name + "_thermostat_pub").c_str(), "on", true);
-        Request();
-      }
-
-      if (getThermostat() != NULL && getThermostat()->IsOff() && _state == States::on) {
-        mqttClient.publish(String("heating/" + _name + "_thermostat_pub").c_str(), "off", true);
-        RequestCoolDown();
-      }
-    }
-
-    void Update() {
-      ProcessThermostat();
-      getValve()->Update();
-
-      if (_state == States::coolDownRequested || _state == States::coolDownWithInhibitRequested) {
-        if (sinceCoolDownRequested > COOLDOWN_TIME * 1000) {
-          getValve()->Off();        
-        }
-
-        if (getValve()->IsOff() && getValve()->IsClosed()) {
-          if (_state == States::coolDownWithInhibitRequested) {
-            _state = States::inhibited;
-          } else {
-            _state = States::off;
-          }
-        }
-      }
-
-      if (getValve()->IsValveOpen() && _state == States::requested) {
-        _state = States::on;
-      }
-
-      if (_state == States::shutDownRequested && getValve()->IsOff() && getValve()->IsClosed()) {
-        _state = States::off;
-      }
-
-      if (_state == States::coolDownWithInhibitRequested && getValve()->IsClosed()) {
-        _state = States::inhibited;
-      }
-
-      Serial.println("Zone " + getName() + " update state: ");
-      Serial.println(_state);
-    }
-
-    Valve *getValve() {
-      return _valve;
-    }
-
-    Thermostat *getThermostat() {
-      return _thermostat;
-    }
-
-    String getName() {
-      return _name;
-    }
-
-    bool IsBoilerRequired() {
-      // Only with the valve really open: if it shuts or fails, the pump stops, so the boiler must too.
-      return _state == States::on && getValve()->IsValveOpen();
-    }
-
-    bool IsPumpRequired() {
-      return getValve()->IsValveOpen();
-    }
-        
-}; // End of HeatingZone class
+    Valve *getValve() { return _valve; }
+    Thermostat *getThermostat() { return _thermostat; }
+    String getName() { return _name; }
+};
