@@ -197,7 +197,7 @@ class Valve : public Manipulator
       closing
     };
 
-    States _state;
+    States _state = States::closed;
     
     //constructor
   public:

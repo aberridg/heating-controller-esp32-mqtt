@@ -33,3 +33,10 @@
 
 # Wifi Password file
 WifiPassword.h
+
+# Local build tools and output
+.tools/
+build/
+
+# MQTT login
+MqttLogin.h

@@ -15,16 +15,14 @@
 
 #include "SSD1306.h"  // ThingPulse ESP8266_and_ESP32_OLED_driver_for_SSD1306_displays
 #include <WiFi.h>
-#include <ESP32Ping.h> // Manually download into libraries directory from: https://github.com/marian-craciunescu/ESP32Ping
-#include <WiFiMulti.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
+#include <Preferences.h>
+#include <Update.h>
 #include <PubSubClient.h>  // Nick O'Leary https://pubsubclient.knolleary.net/
 #include <elapsedMillis.h>
 #include <LinkedList.h>
-
-WiFiMulti WiFiMulti;
 
 const char* ssid     = "New Home";                          //WiFi Name
 // For wifi password, please create a new file called WifiPassword.h
@@ -36,14 +34,10 @@ const char* ssid     = "New Home";                          //WiFi Name
 /*
    MQTT server details
 */
-const char* mqttServer = "192.168.0.55";
+#include "./MqttLogin.h" // server, user and password: copy MqttLogin.example.h
 const int mqttPort = 1883;
-const char* mqttUser = "";
-const char* mqttPassword = "";
 #define MSG_BUFFER_SIZE  (50)
 char msg[MSG_BUFFER_SIZE];
-
-bool pingOk = false;
 
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
@@ -60,6 +54,8 @@ SSD1306 display(0x3c, 32, 33); // instance for the OLED. Addr, SDA, SCL
 #include "./Devices.h" // valves, pumps, thermostat classes (use the constants defines above)
 #include "./HeatingZone.h"
 #include "./HeatingSystem.h"
+#include "./UpdateGuard.h"
+#include "./ConnectionPlan.h"
 
 ////////////////////////////////////////////////////
 //   CONFIGURATION BLOCK
@@ -110,85 +106,105 @@ void printConfiguration() {
 
 }
 
-bool connectToWifi(bool forceReconnect) {
-  if (!forceReconnect && WiFi.status() == WL_CONNECTED) {
-    return true;
-  }
-  clearDisplay();
-  if (forceReconnect) {
-    printOLED("Force WiFi");
-    WiFi.disconnect();
-  }
+UpdateGuard updateGuard;
+ConnectionPlan connectionPlan;
+bool otaStarted = false;
 
-  int retries = 0;
-  while (WiFiMulti.run() != WL_CONNECTED && retries < 5)
-  {
-    //WiFi.disconnect();
-    printOLED("Connecting to WiFi");
-    Serial.println("Connecting to WiFi");
-    WiFi.begin(ssid, password);
-    delay(4000);
-    retries ++;
+// Return to the firmware that was running before the last update, if there is one.
+void goBackToPreviousFirmware() {
+  if (Update.canRollBack() && Update.rollBack()) {
+    Serial.println("New firmware failed its trial: going back to the previous one");
+    ESP.restart();
   }
-  clearDisplay();
-  if (WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-  printOLED("WiFi connected.");
-  printOLED("IP address: ");
-  printOLED(WiFi.localIP().toString());
-
-  return true;
+  Serial.println("No previous firmware to go back to: carrying on");
 }
 
-bool mqttConnect(bool forceReconnect) {
-  if (!forceReconnect && mqttClient.connected()) return true;
-  // MQTT
-  mqttClient.setServer(mqttServer, mqttPort);
+// First thing at start: count the starts of new firmware, so that one that keeps crashing is undone.
+void checkFirmwareAtBoot() {
+  Preferences p;
+  p.begin("updates", false);
+  String me = ESP.getSketchMD5();
+  bool isNew = p.getString("good", "") != me;
+  int bootsBefore = p.getString("trial", "") == me ? p.getInt("boots", 0) : 0;
+  if (isNew) {
+    p.putString("trial", me);
+    p.putInt("boots", bootsBefore + 1);
+  }
+  p.end();
+  if (updateGuard.AtBoot(isNew, bootsBefore) == UpdateGuard::goBack) goBackToPreviousFirmware();
+}
 
-  int retries = 0;
+void checkFirmwareTrial() {
+  switch (updateGuard.Tick(otaStarted && WiFi.status() == WL_CONNECTED, millis())) {
+    case UpdateGuard::accept: {
+      Preferences p;
+      p.begin("updates", false);
+      p.putString("good", ESP.getSketchMD5());
+      p.end();
+      Serial.println("New firmware accepted");
+      break;
+    }
+    case UpdateGuard::goBack:
+      goBackToPreviousFirmware();
+      break;
+    default:
+      break;
+  }
+}
+
+void startWifi() {
+  printOLED("Connecting to WiFi");
+  WiFi.disconnect();
+  WiFi.begin(ssid, password); // returns at once; the loop carries on meanwhile
+}
+
+// One attempt. Gives up after a few seconds, so updates over the air are never held up for long.
+void mqttConnect() {
   clearDisplay();
   printTimeStamp();
-  while ((forceReconnect && retries < 3) || (!mqttClient.connected() && retries < 3)) {
-    printOLED("Connecting to MQTT...");
-
-    mqttClient.setKeepAlive( 90 ); // setting keep alive to 90 seconds
-    if (mqttClient.connect("Heating Controller", mqttUser, mqttPassword )) {
-      mqttClient.publish("esp/test", "Setup bonjour");
-      // Now subscribe to all the topics we need
-      heatingSystem.SubscribeToAllTopics();
-      mqttClient.setCallback(callback);
-      printOLED("Connected to MQTT");
-      return (true);
-    }
-    retries++;
-    delay(500);
+  printOLED("Connecting to MQTT...");
+  mqttClient.setServer(mqttServer, mqttPort);
+  mqttClient.setKeepAlive(90);
+  mqttClient.setSocketTimeout(5);
+  mqttClient.setCallback(callback);
+  if (mqttClient.connect("Heating Controller", mqttUser, mqttPassword)) {
+    mqttClient.publish("esp/test", "Setup bonjour");
+    mqttClient.publish("esp/version", __DATE__ " " __TIME__, true);
+    heatingSystem.SubscribeToAllTopics();
+    printOLED("Connected to MQTT");
+    printOLED(WiFi.localIP().toString());
+  } else {
+    printOLED("MQTT connect Failed");
+    printOLED(String(mqttClient.state()));
   }
-  clearDisplay();
-  printOLED("MQTT connect Failed");
-  printOLED(String(mqttClient.state()));
-  return false;
 }
 
 void setup()
 {
   // initializations
   Serial.begin(115200);
+  checkFirmwareAtBoot();
   display.init(); // initialise the OLED
   display.setFont(ArialMT_Plain_10); // does what is says
   // Set the origin of text to top left
   display.setTextAlignment(TEXT_ALIGN_LEFT);
   display.flipScreenVertically();
-  WiFiMulti.addAP(ssid, password);
 
+  // Heating first: hot water follows its own thermostat even without Wi-Fi.
+  HeatingZone *mill = new HeatingZone("Mill",  new Valve(MILL_V, MILL_MICROSWITCH, "V-M"),  NULL);
+  HeatingZone *engr = new HeatingZone("EngR", new Valve(ENG_RM_VALVE, ENG_RM_MICROSWITCH, "V-E"), NULL);
+  HeatingZone *gran = new HeatingZone("Gran",  new Valve(GRANARY_VALVE, GRANARY_MICROSWITCH, "V-G"), NULL);
+  HeatingZone *dhw = new HeatingZone("DHW", new Valve(DHW_VALVE, DHW_MICROSWITCH, "V-D"), new Thermostat(DHW_THERMO, "T-D"));
+  heatingSystem.AddZone(mill);
+  heatingSystem.AddZone(engr);
+  heatingSystem.AddZone(gran);
+  heatingSystem.AddZone(dhw);
 
-  if (!connectToWifi(false)) {
-    printOLED("Can't connect to WiFi!");
-    delay(5000);
-    ESP.restart();
-  }
-
-  timeClient.begin();
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN); // with several access points, use the strongest
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  startWifi();
 
   //
   // OTA Stuff
@@ -232,84 +248,53 @@ void setup()
     else if (error == OTA_END_ERROR) Serial.println("End Failed");
   });
 
-  ArduinoOTA.begin();
-
-  HeatingZone *mill = new HeatingZone("Mill",  new Valve(MILL_V, MILL_MICROSWITCH, "V-M"),  NULL);
-  HeatingZone *engr = new HeatingZone("EngR", new Valve(ENG_RM_VALVE, ENG_RM_MICROSWITCH, "V-E"), NULL);
-  HeatingZone *gran = new HeatingZone("Gran",  new Valve(GRANARY_VALVE, GRANARY_MICROSWITCH, "V-G"), NULL);
-  HeatingZone *dhw = new HeatingZone("DHW", new Valve(DHW_VALVE, DHW_MICROSWITCH, "V-D"), new Thermostat(DHW_THERMO, "T-D"));
-  heatingSystem.AddZone(mill);
-  heatingSystem.AddZone(engr);
-  heatingSystem.AddZone(gran);
-  heatingSystem.AddZone(dhw);
-
-  mqttConnect(false);
+  // ArduinoOTA.begin() follows in loop(), as soon as Wi-Fi is up.
 
   printConfiguration();
   //wdt_enable(WDTO_1S);  // Watchdog: reset board after one second, if no "pat the dog" received
 }
 
 elapsedMillis sinceUpdate;
-elapsedMillis sinceSuccessfulMqtt;
-elapsedMillis sinceMqttRetry;
-elapsedMillis sinceReconnect;
-elapsedMillis sincePing;
+elapsedMillis sinceClock;
 
 void loop () {
+  bool wifiUp = WiFi.status() == WL_CONNECTED;
+
+  // Updates over the air come first, whatever state everything else is in.
+  if (wifiUp && !otaStarted) {
+    ArduinoOTA.begin();
+    timeClient.begin();
+    otaStarted = true;
+  }
+  if (otaStarted) ArduinoOTA.handle();
+  checkFirmwareTrial();
 
   if (sincePrintOLED > 100 && !flushed) {
     flushDisplay();
   }
 
-  // loop returns false if mqttClient is no longer connected
-  bool isMqttDisconnected = !mqttClient.loop();
-  if (sinceReconnect > 3600000) { // 1hr
-    mqttClient.disconnect();
-    sinceReconnect = 0;
-    isMqttDisconnected = true;
-  }
-
-  if (!connectToWifi(isMqttDisconnected)) {
-    printOLED("Can't connect to WiFi!");
-    delay(20000);
-    ESP.restart();
-  }
-
-  if (isMqttDisconnected && sinceMqttRetry > 30000) {
-    if (mqttConnect(isMqttDisconnected)) {
-      sinceSuccessfulMqtt = 0;
-    }
-    sinceMqttRetry = 0;
-  }
-
-  if (sinceSuccessfulMqtt > 12000000) {
-    printOLED("Can't connect to MQTT!");
-
+  bool mqttUp = mqttClient.loop(); // false if no longer connected
+  ConnectionPlan::Steps next = connectionPlan.Next(millis(), wifiUp, mqttUp);
+  if (next.restart) {
+    printOLED("No connection: restarting");
+    flushDisplay();
     delay(2000);
     ESP.restart();
   }
+  if (next.retryWifi) startWifi();
+  if (next.dropMqtt) mqttClient.disconnect();
+  if (next.tryMqtt) mqttConnect();
 
-  ArduinoOTA.handle();
+  // Once a minute at most: it waits up to a second for an answer.
+  if (wifiUp && sinceClock > 60000) {
+    timeClient.update();
+    sinceClock = 0;
+  }
 
   if (sinceUpdate > 1000) {
-
-    // Don't update timeClient if unsuccessful ping
-    if (sincePing > 3000) {
-      pingOk = Ping.ping("google.com");
-    }
-
-    if (pingOk) {
-      timeClient.update();
-    }
-
-    //Serial.println("Updating");
     // Use Indication LED to show board is alive
     iLED.Alternate();
     heatingSystem.Update();
-
-    // Reset the WatchDog timer (pat the dog)
-    //wdt_reset();
-
     sinceUpdate = 0;
   }
 }
@@ -332,7 +317,6 @@ void printTimeStamp() {
   sprintf(time, "%02d:%02d:%02d:%02d", (int)days, (int)hours, (int)minutes, (int)seconds);
 
   printOLED(time);
-  timeClient.update();
   String formattedTime = timeClient.getFormattedTime();
   printOLED(formattedTime);
 }

@@ -148,7 +148,8 @@ class HeatingZone
     }
 
     bool IsBoilerRequired() {
-      return _state == States::on;
+      // Only with the valve really open: if it shuts or fails, the pump stops, so the boiler must too.
+      return _state == States::on && getValve()->IsValveOpen();
     }
 
     bool IsPumpRequired() {

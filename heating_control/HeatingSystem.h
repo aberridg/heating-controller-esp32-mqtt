@@ -137,10 +137,17 @@ class HeatingSystem
       }
     }
 
+    // The whole message must match: an empty one (a cleared retained message) is not "on".
+    static bool IsMessage(const byte* payload, unsigned int length, const char* text) {
+      return length == strlen(text) && !strncmp((const char *)payload, text, length);
+    }
+
     void HandleMqtt(char* topic, byte* payload, unsigned int length) {
       Serial.println("Handle MQTT");
       Serial.println(topic);
-      Serial.println((char *)payload);
+      char text[16]; // the payload has no end marker of its own
+      snprintf(text, sizeof(text), "%.*s", (int)length, (const char *)payload);
+      Serial.println(text);
 
       for (int i = 0; i < _zones.size(); i++) {
         HeatingZone *zone = _zones.get(i);
@@ -150,12 +157,12 @@ class HeatingSystem
         if (strcmp(topic, zoneTopic.c_str()) == 0) {
           clearDisplay();
           printOLED("Got message");
-          printOLED((char*)payload);
+          printOLED(text);
 
-          if (!strncmp((char *)payload, "on", length)) {
+          if (IsMessage(payload, length, "on")) {
             mqttClient.publish(String(zoneTopic + "_pub").c_str(), "on", true);
             zone->Request();
-          } else if (!strncmp((char *)payload, "off", length)) {
+          } else if (IsMessage(payload, length, "off")) {
             mqttClient.publish(String(zoneTopic + "_pub").c_str(), "off", true);
             if (zone->IsOn() && CountZonesOn() == 1) {
               // Only request cool down if this is the one and only zone that is on!
@@ -163,7 +170,7 @@ class HeatingSystem
             } else {
               zone->RequestShutDown();
             }
-          } else if (!strncmp((char *)payload, "inhibit", length)) {
+          } else if (IsMessage(payload, length, "inhibit")) {
             mqttClient.publish(String(zoneTopic + "_pub").c_str(), "inhibit", true);
             if (zone->IsOn() && CountZonesOn() == 1) {
               // Only request cool down if this is the one and only zone that is on!
@@ -171,7 +178,7 @@ class HeatingSystem
             } else {
               zone->Inhibit();
             }
-          } else if (!strncmp((char *)payload, "uninhibit", length)) {
+          } else if (IsMessage(payload, length, "uninhibit")) {
             mqttClient.publish(String(zoneTopic + "_pub").c_str(), "uninhibit", true);
             zone->Uninhibit();
           }
